@@ -1,0 +1,16 @@
+# makepkg build directories
+src/
+pkg/
+
+# build output
+phantom-display-headless
+*.o
+
+# generated wayland protocol bindings
+zkde-screencast-unstable-v1-client-protocol.h
+zkde-screencast-unstable-v1-protocol.c
+
+# package artifacts
+*.pkg.tar.zst
+*.pkg.tar.xz
+*.pkg.tar.gz

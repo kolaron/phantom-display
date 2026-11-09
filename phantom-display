@@ -1,0 +1,351 @@
+#!/usr/bin/env bash
+#
+# phantom-display - switch KDE Plasma between a physical monitor and a
+# headless virtual monitor suitable for Sunshine/Moonlight streaming.
+#
+# SPDX-License-Identifier: MIT
+#
+# Configuration (first existing file wins, later values override earlier):
+#   /etc/phantom-display.conf
+#   ${XDG_CONFIG_HOME:-~/.config}/phantom-display.conf
+#
+# Recognised settings:
+#   OUTPUT_NAME       KWin name of the virtual output (default: Virtual-Sunshine)
+#   PHYSICAL_MONITOR  connector of the monitor used when sitting at the desk
+#   TV                second physical connector to keep disabled (may be empty)
+#   REFRESH_HZ        refresh rate of the virtual output (default: 120)
+#   SUNSHINE_SERVICE  systemd user unit of Sunshine
+#   SUNSHINE_CONFIG   path to sunshine.conf
+#
+set -u -o pipefail
+
+readonly PROGRAM="phantom-display"
+readonly HELPER_NAME="phantom-display-headless"
+
+CONFIG_FILES=(
+    "/etc/phantom-display.conf"
+    "${XDG_CONFIG_HOME:-$HOME/.config}/phantom-display.conf"
+)
+
+OUTPUT_NAME="Virtual-Sunshine"
+PHYSICAL_MONITOR="DP-1"
+TV="HDMI-A-1"
+REFRESH_HZ=120
+SUNSHINE_SERVICE="app-dev.lizardbyte.app.Sunshine.service"
+SUNSHINE_CONFIG="$HOME/.config/sunshine/sunshine.conf"
+
+for cfg in "${CONFIG_FILES[@]}"; do
+    if [[ -r "$cfg" ]]; then
+        # shellcheck disable=SC1090
+        source "$cfg"
+    fi
+done
+
+PHYSICAL_MONITOR="${PHYSICAL_MONITOR:-}"
+TV="${TV:-}"
+REFRESH_HZ="${REFRESH_HZ:-120}"
+
+MODE_WIDTH=2560
+MODE_HEIGHT=1440
+MODE_REFRESH_HZ=120   # 4k uses 60 Hz (see apply_mode)
+
+readonly RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID}"
+readonly LOCK="$RUNTIME_DIR/phantom-display.lock"
+readonly PID_FILE="$RUNTIME_DIR/phantom-display.pid"
+readonly STATE_FILE="$RUNTIME_DIR/phantom-display.state"
+readonly HELPER_LOG="$RUNTIME_DIR/phantom-display-helper.log"
+
+export XDG_RUNTIME_DIR="$RUNTIME_DIR"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-1}"
+export DISPLAY="${DISPLAY:-:0}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$RUNTIME_DIR/bus}"
+
+HELPER_BIN="$(command -v "$HELPER_NAME" 2>/dev/null || true)"
+[[ -n "$HELPER_BIN" ]] || HELPER_BIN="$HOME/.local/bin/$HELPER_NAME"
+
+die() {
+    printf '%s: error: %s\n' "$PROGRAM" "$*" >&2
+    exit 1
+}
+
+warn() {
+    printf '%s: warning: %s\n' "$PROGRAM" "$*" >&2
+}
+
+usage() {
+    cat <<EOF
+Usage: $PROGRAM <command> [options]
+
+Commands:
+  stream [1080p|1440p|4k]  Create the virtual monitor and disable physical
+                           outputs. Defaults to 1440p.
+  local                    Restore the physical monitor and remove the
+                           virtual one.
+  setup                    One-time: pin Sunshine to KWin capture of the
+                           virtual output (restarts Sunshine once).
+  status                   Show current mode, outputs and Sunshine state.
+  help                     Show this help.
+EOF
+}
+
+read_helper_pid() {
+    local pid=""
+    [[ -r "$PID_FILE" ]] || return 1
+    read -r pid < "$PID_FILE" || return 1
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    [[ -r "/proc/$pid/cmdline" ]] || return 1
+    [[ "$(tr '\0' '\n' < "/proc/$pid/cmdline" | head -1)" == *"$HELPER_NAME" ]] || return 1
+    printf '%s\n' "$pid"
+}
+
+# True only for a real KWin output object, never for a mode-name string.
+output_exists() {
+    local wanted="$1"
+    kscreen-doctor --json 2>/dev/null | python3 -c '
+import json, sys
+
+want = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+
+def walk(node):
+    if isinstance(node, dict):
+        if node.get("name") == want and any(
+            key in node for key in ("enabled", "connected", "geometry")
+        ):
+            sys.exit(0)
+        for value in node.values():
+            walk(value)
+    elif isinstance(node, list):
+        for value in node:
+            walk(value)
+
+walk(data)
+sys.exit(1)
+' "$wanted"
+}
+
+wait_for_output() {
+    local wanted="$1" attempts=0
+    while (( attempts++ < 50 )); do
+        output_exists "$wanted" && return 0
+        sleep 0.2
+    done
+    return 1
+}
+
+set_sunshine_value() {
+    local key="$1" value="$2"
+    [[ -f "$SUNSHINE_CONFIG" ]] || die "Sunshine config not found: $SUNSHINE_CONFIG"
+    if grep -q "^[[:space:]]*$key[[:space:]]*=" "$SUNSHINE_CONFIG"; then
+        sed -i -E "s|^[[:space:]]*$key[[:space:]]*=.*|$key = $value|" "$SUNSHINE_CONFIG"
+    elif [[ -n "$value" ]]; then
+        printf '\n%s = %s\n' "$key" "$value" >> "$SUNSHINE_CONFIG"
+    fi
+}
+
+restart_sunshine() {
+    systemctl --user restart "$SUNSHINE_SERVICE" || die "Could not restart $SUNSHINE_SERVICE"
+    sleep 8
+}
+
+start_helper() {
+    local pid attempts=0
+
+    pid="$(read_helper_pid)" && kill -0 "$pid" 2>/dev/null && return 0
+
+    rm -f "$PID_FILE"
+    setsid "$HELPER_BIN" "$MODE_WIDTH" "$MODE_HEIGHT" \
+        > "$HELPER_LOG" 2>&1 < /dev/null 9>&- &
+    pid=$!
+    printf '%s\n' "$pid" > "$PID_FILE"
+
+    while (( attempts++ < 100 )); do
+        kill -0 "$pid" 2>/dev/null || break
+        output_exists "$OUTPUT_NAME" && return 0
+        sleep 0.1
+    done
+
+    if ! kill -0 "$pid" 2>/dev/null; then
+        cat "$HELPER_LOG" >&2 2>/dev/null || true
+        die "the headless output helper exited; is KWin running and permitted?"
+    fi
+    return 0
+}
+
+stop_helper() {
+    local pid p attempts=0
+
+    if pid="$(read_helper_pid)"; then
+        kill "$pid" 2>/dev/null || true
+        while kill -0 "$pid" 2>/dev/null && (( attempts++ < 30 )); do
+            sleep 0.1
+        done
+        kill -9 "$pid" 2>/dev/null || true
+    fi
+
+    # Sweep orphans, matching argv[0] exactly so the calling shell is never hit.
+    for p in $(pgrep -f "$HELPER_NAME" 2>/dev/null); do
+        [[ "$p" == "$$" || "$p" == "$PPID" ]] && continue
+        if [[ "$(tr '\0' '\n' < "/proc/$p/cmdline" 2>/dev/null | head -1)" == *"$HELPER_NAME" ]]; then
+            kill "$p" 2>/dev/null || true
+            sleep 0.2
+            kill -9 "$p" 2>/dev/null || true
+        fi
+    done
+    rm -f "$PID_FILE"
+}
+
+apply_mode() {
+    case "$1" in
+        1080p) MODE_WIDTH=1920; MODE_HEIGHT=1080; MODE_REFRESH_HZ="$REFRESH_HZ" ;;
+        1440p) MODE_WIDTH=2560; MODE_HEIGHT=1440; MODE_REFRESH_HZ="$REFRESH_HZ" ;;
+        # 4k caps at 60 Hz: higher rates on a virtual output are pointless
+        # for streaming and cost more bandwidth.
+        4k|2160p) MODE_WIDTH=3840; MODE_HEIGHT=2160; MODE_REFRESH_HZ=60 ;;
+        *) die "unknown mode '$1' (use 1080p, 1440p or 4k)" ;;
+    esac
+}
+
+require_physical_monitor() {
+    [[ -n "$PHYSICAL_MONITOR" ]] ||
+        die "PHYSICAL_MONITOR is not configured (see /etc/phantom-display.conf)"
+}
+
+stream_mode() {
+    local refresh_mhz
+
+    apply_mode "${1:-1440p}"
+    require_physical_monitor
+    refresh_mhz=$(( MODE_REFRESH_HZ * 1000 ))
+
+    # Re-creating the output avoids a stale helper when the mode changes.
+    if [[ "$(cat "$STATE_FILE" 2>/dev/null)" == "stream" ]]; then
+        stop_helper
+        sleep 1
+    fi
+
+    kscreen-doctor --json > "$RUNTIME_DIR/phantom-display-backup.json" 2>/dev/null || true
+
+    start_helper
+    wait_for_output "$OUTPUT_NAME" || {
+        # If we were already streaming, physical outputs are currently off:
+        # bring the monitor back so the machine is not left headless.
+        if [[ "$(cat "$STATE_FILE" 2>/dev/null)" == "stream" ]]; then
+            kscreen-doctor "output.$PHYSICAL_MONITOR.enable" >/dev/null 2>&1 || true
+            printf 'local\n' > "$STATE_FILE"
+        fi
+        stop_helper
+        die "the virtual output did not appear in KWin"
+    }
+
+    # Virtual outputs only advertise the size they were created with, so
+    # register the requested refresh rate as a custom mode first.
+    kscreen-doctor \
+        "output.$OUTPUT_NAME.addCustomMode.$MODE_WIDTH.$MODE_HEIGHT.$refresh_mhz.reduced" \
+        >/dev/null 2>&1 || true
+
+    if ! kscreen-doctor \
+        "output.$OUTPUT_NAME.enable" \
+        "output.$OUTPUT_NAME.mode.${MODE_WIDTH}x${MODE_HEIGHT}@$MODE_REFRESH_HZ" \
+        "output.$OUTPUT_NAME.position.0,0" \
+        "output.$OUTPUT_NAME.priority.1" \
+        "output.$OUTPUT_NAME.scale.1" >/dev/null; then
+        stop_helper
+        die "KWin rejected enabling the virtual output; physical outputs untouched"
+    fi
+
+    local disable_args=("output.$PHYSICAL_MONITOR.disable")
+    [[ -n "$TV" ]] && disable_args+=("output.$TV.disable")
+
+    if ! kscreen-doctor "${disable_args[@]}" >/dev/null; then
+        kscreen-doctor "output.$PHYSICAL_MONITOR.enable" >/dev/null 2>&1 || true
+        [[ -n "$TV" ]] && kscreen-doctor "output.$TV.disable" >/dev/null 2>&1 || true
+        stop_helper
+        die "KWin rejected disabling physical outputs; rolled back"
+    fi
+
+    # Sunshine re-enumerates outputs at every stream start, so no restart is
+    # needed here: the running session keeps its connection.
+    printf 'stream\n' > "$STATE_FILE"
+    printf '%s: stream mode, %s %dx%d@%d, %s disabled\n' \
+        "$PROGRAM" "$OUTPUT_NAME" "$MODE_WIDTH" "$MODE_HEIGHT" "$MODE_REFRESH_HZ" \
+        "$PHYSICAL_MONITOR"
+}
+
+local_mode() {
+    require_physical_monitor
+
+    # Let KWin choose the output's preferred mode instead of hardcoding one.
+    if ! kscreen-doctor \
+        "output.$PHYSICAL_MONITOR.enable" \
+        "output.$PHYSICAL_MONITOR.position.0,0" \
+        "output.$PHYSICAL_MONITOR.priority.1" \
+        "output.$PHYSICAL_MONITOR.scale.1" >/dev/null; then
+        die "could not enable $PHYSICAL_MONITOR; check the connector in /etc/phantom-display.conf"
+    fi
+    [[ -n "$TV" ]] && kscreen-doctor "output.$TV.disable" >/dev/null 2>&1 || true
+
+    stop_helper
+    printf 'local\n' > "$STATE_FILE"
+    printf '%s: local mode, %s restored\n' "$PROGRAM" "$PHYSICAL_MONITOR"
+}
+
+setup_mode() {
+    set_sunshine_value capture kwin
+    set_sunshine_value output_name "$OUTPUT_NAME"
+    restart_sunshine
+    printf '%s: setup complete - capture=kwin, output_name=%s\n' \
+        "$PROGRAM" "$OUTPUT_NAME"
+}
+
+status_mode() {
+    local pid
+    printf 'Mode:     %s\n' "$(cat "$STATE_FILE" 2>/dev/null || printf local)"
+    printf 'Helper:   '
+    if pid="$(read_helper_pid)"; then
+        printf 'running (pid %s)\n' "$pid"
+    else
+        printf 'stopped\n'
+    fi
+    printf 'Sunshine: '
+    systemctl --user --no-block show "$SUNSHINE_SERVICE" \
+        -p ActiveState -p SubState --value 2>/dev/null | paste -sd/ - || printf 'unknown\n'
+    printf 'Capture:  '
+    grep -E '^[[:space:]]*(capture|output_name)[[:space:]]*=' "$SUNSHINE_CONFIG" 2>/dev/null |
+        paste -sd', ' - || printf 'not configured\n'
+    printf '\n'
+    kscreen-doctor --outputs
+}
+
+main() {
+    local command="${1:-help}"
+    [[ $# -gt 0 ]] && shift
+
+    case "$command" in
+        setup)
+            setup_mode
+            return 0
+            ;;
+        help|-h|--help) usage; return 0 ;;
+        stream|local|status) ;;
+        *) usage >&2; exit 2 ;;
+    esac
+
+    [[ -x "$HELPER_BIN" ]] || die "helper '$HELPER_NAME' not found; install the package"
+    command -v kscreen-doctor >/dev/null || die "kscreen-doctor not found; install kscreen"
+    command -v python3 >/dev/null || die "python3 not found"
+
+    exec 9> "$LOCK"
+    flock -w 15 9 || die "another display-mode change is in progress"
+
+    case "$command" in
+        stream) stream_mode "${1:-}" ;;
+        local)  local_mode ;;
+        status) status_mode ;;
+    esac
+}
+
+main "$@"

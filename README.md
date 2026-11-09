@@ -1,0 +1,180 @@
+# phantom-display
+
+An **add-on for [Sunshine](https://app.lizardbyte.dev/Sunshine) game streaming**
+on **KDE Plasma 6 (Wayland)**. It gives Sunshine a headless virtual monitor, so
+you can stream your desktop with [Moonlight](https://moonlight-stream.org/)
+**even when no physical monitor is connected or powered on**.
+
+Sunshine does the streaming; `phantom-display` supplies and switches the display
+it captures. It creates a real KWin output via the KDE screencast protocol and
+also points Sunshine's own config at it — no HDMI dummy plug, no extra X/Wayland
+server, and no Sunshine restart to change resolution.
+
+## Why
+
+A desktop that is normally used at a monitor is awkward to stream from:
+
+- If the monitor is off, the GPU may not expose an output at all.
+- If the monitor is switched to another PC's HDMI input, the desktop can end up
+  on the wrong connector or at the wrong resolution.
+- Restarting Sunshine to change displays drops the Moonlight connection.
+
+`phantom-display` solves this by giving KWin a **persistent-in-session virtual
+output** and toggling between that and the physical monitor. It then configures
+Sunshine (`capture = kwin`, `output_name = Virtual-Sunshine`) so Sunshine
+captures that output. Sunshine keeps running throughout, so an active Moonlight
+session survives the switch.
+
+## Requirements
+
+- [Sunshine](https://app.lizardbyte.dev/Sunshine) (the streaming host this
+  add-on configures) and [Moonlight](https://moonlight-stream.org/) on the
+  client
+- KDE Plasma 6 running on **Wayland** (KWin with `zkde_screencast_unstable_v1`)
+- `kscreen` (`kscreen-doctor`), `wayland`, `python`
+- Arch Linux (x86_64) — the package is Arch-specific; the scripts work on any
+  distro if installed by hand
+
+## Install
+
+```bash
+makepkg -si
+```
+
+Then grant KWin permission for the helper. The package installs
+`/usr/share/applications/phantom-display.kwin.desktop`; KWin picks it up
+automatically (log out and back in if you just installed it).
+
+Configure your connectors in `/etc/phantom-display.conf` (or
+`~/.config/phantom-display.conf`):
+
+```ini
+OUTPUT_NAME="Virtual-Sunshine"
+PHYSICAL_MONITOR="DP-1"
+TV="HDMI-A-1"
+REFRESH_HZ=120
+```
+
+Find connector names with `kscreen-doctor --outputs`.
+
+## One-time setup
+
+Pin Sunshine to KWin capture of the virtual output. This restarts Sunshine once:
+
+```bash
+phantom-display setup
+```
+
+This writes `capture = kwin` and `output_name = Virtual-Sunshine` into
+`sunshine.conf`.
+
+After this, Sunshine re-enumerates outputs every time a stream starts, so
+switching displays never requires a restart and never drops a session.
+
+## Usage
+
+```bash
+phantom-display stream            # virtual monitor at 1440p@120
+phantom-display stream 1080p      # 1920x1080@120
+phantom-display stream 4k         # 3840x2160@60 (capped; see below)
+phantom-display local             # back to the physical monitor
+phantom-display status            # current mode, outputs, Sunshine state
+```
+
+`stream` disables the physical monitor and the TV, so the session runs purely on
+the virtual output. `local` re-enables the physical monitor at its preferred
+mode and removes the virtual output.
+
+## Sunshine integration
+
+`phantom-display` wraps the Sunshine host: it prepares the display Sunshine
+captures, and it never restarts Sunshine, so a live Moonlight session survives
+every switch. The one-time `setup` command wires Sunshine to the virtual output.
+
+Because no restart is involved, `stream`/`local` are safe as app `prep-cmd`
+entries in `apps.json` — the standard way to make Sunshine select the right
+display per game:
+
+```json
+{
+  "apps": [
+    {
+      "name": "Desktop 1440p",
+      "image-path": "desktop.png",
+      "prep-cmd": [
+        {
+          "do": "phantom-display stream 1440p",
+          "undo": "phantom-display local"
+        }
+      ]
+    },
+    {
+      "name": "Desktop 4K",
+      "image-path": "desktop.png",
+      "prep-cmd": [
+        {
+          "do": "phantom-display stream 4k",
+          "undo": "phantom-display local"
+        }
+      ]
+    }
+  ]
+}
+```
+
+## How it works
+
+```
+phantom-display          bash CLI: switches KDE outputs, configures Sunshine
+phantom-display-headless C helper: asks KWin for a virtual output, then idles
+```
+
+The helper connects to the Wayland compositor, binds
+`zkde_screencast_unstable_v1`, calls `stream_virtual_output_with_description()`,
+and stays alive. KWin removes the virtual output when the process exits.
+`phantom-display stream` starts the helper, registers a custom refresh mode on
+the new output with `kscreen-doctor`, and disables the physical outputs
+atomically.
+
+Sunshine is pointed at this output by `phantom-display setup`, which writes
+`capture = kwin` and `output_name = Virtual-Sunshine` into `sunshine.conf`.
+Sunshine re-enumerates outputs at every stream start and captures the virtual
+one whenever it exists.
+
+Virtual outputs only advertise the size they were created with, which is why the
+script registers the requested refresh rate as a custom mode before selecting
+it. **4K is capped at 60 Hz** (higher virtual refresh rates gain nothing for
+streaming and cost bandwidth); 1080p and 1440p use `REFRESH_HZ` (default 120).
+
+## Safety
+
+- Physical outputs are only disabled after the virtual output is confirmed
+  present, and a rejected change is rolled back.
+- A `flock` guard prevents concurrent mode changes.
+- `local` restores whichever mode KWin considers preferred, so it adapts if the
+  monitor or its mode list changes.
+- Helper cleanup matches `argv[0]` exactly and never kills the calling shell.
+
+## Troubleshooting
+
+**`KWin screencast protocol unavailable or not permitted`** The permission
+desktop file is missing or not yet picked up. Ensure
+`/usr/share/applications/phantom-display.kwin.desktop` exists and matches
+`Exec=/usr/bin/phantom-display-headless`, then log out and back in.
+
+**`the virtual output did not appear in KWin`** Check
+`$XDG_RUNTIME_DIR/phantom-display-helper.log`. Confirm you are in a Plasma
+Wayland session (`echo $XDG_SESSION_TYPE` should print `wayland`).
+
+**`could not enable DP-1`** The connector name in `/etc/phantom-display.conf` is
+wrong or the monitor is unplugged. Verify with `kscreen-doctor --outputs`.
+
+**Streams fall back to the physical monitor** Sunshine logs
+`Previous active display [Virtual-Sunshine] is no longer present` when no
+virtual output exists at stream start. Make sure the `do` prep-command runs
+before the stream begins — `phantom-display stream` is the first thing to
+execute.
+
+## License
+
+MIT

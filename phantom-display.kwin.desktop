@@ -1,0 +1,7 @@
+[Desktop Entry]
+Exec=/usr/bin/phantom-display-headless
+X-KDE-Wayland-Interfaces=zkde_screencast_unstable_v1
+Type=Application
+Name=phantom-display KWin screencast permission
+Comment=Allows phantom-display to create a virtual output in KWin
+NoDisplay=true
