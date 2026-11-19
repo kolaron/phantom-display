@@ -12,8 +12,10 @@
 # Recognised settings:
 #   OUTPUT_NAME       KWin name of the virtual output (default: Virtual-Sunshine)
 #   PRIMARY_OUTPUTS   connectors driven while sitting at the desk; ALL of them
-#                     are disabled while streaming and restored afterwards
-#                     (array; the legacy PHYSICAL_MONITOR value still works)
+#                     are disabled while streaming and restored afterwards.
+#                     Written as a bracketed list: [DP-1, DP-2]
+#                     (bash array and plain-string forms are also accepted, as
+#                     is the legacy PHYSICAL_MONITOR single value)
 #   REFRESH_HZ        refresh rate of the virtual output (default: 120)
 #   SUNSHINE_SERVICE  systemd user unit of Sunshine
 #   SUNSHINE_CONFIG   path to sunshine.conf
@@ -31,8 +33,49 @@ CONFIG_FILES=(
     "${XDG_CONFIG_HOME:-$HOME/.config}/phantom-display.conf"
 )
 
+# Source a config file, first translating list settings into real bash arrays.
+#
+# The preferred config syntax is a bracketed list:
+#
+#     PRIMARY_OUTPUTS=[DP-1, DP-2]
+#
+# That is not valid shell, so it cannot be sourced directly. Any
+# "KEY = [a, b]" line is rewritten as an array assignment. Emitting an array
+# (rather than a bare string) matters: a later config file assigning a scalar
+# to a name that already holds an array would only overwrite element 0, and the
+# rest of the earlier list would silently survive.
+load_config() {
+    local cfg="$1" line key value tmp item items
+    tmp="$(mktemp)" || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^([[:space:]]*)([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*\[(.*)\]([[:space:]]*(#.*)?)$ ]]; then
+            key="${BASH_REMATCH[2]}"
+            value="${BASH_REMATCH[3]}"
+            items=()
+            for item in ${value//,/ }; do
+                item="${item%\"}"; item="${item#\"}"
+                item="${item%\'}"; item="${item#\'}"
+                [[ -n "$item" ]] && items+=("$item")
+            done
+            printf '%s%s=(' "${BASH_REMATCH[1]}" "$key"
+            for item in "${items[@]}"; do
+                printf "'%s' " "${item//\'/\'\\\'\'}"
+            done
+            printf ')%s\n' "${BASH_REMATCH[4]}"
+        else
+            printf '%s\n' "$line"
+        fi
+    done < "$cfg" > "$tmp"
+    # shellcheck disable=SC1090
+    source "$tmp"
+    local rc=$?
+    rm -f "$tmp"
+    return $rc
+}
+
 OUTPUT_NAME="Virtual-Sunshine"
-PRIMARY_OUTPUTS=()      # filled in after config loading, see below
+unset PRIMARY_OUTPUTS   # set means "configured"; unset falls back below
+PRIMARY_OUTPUTS_CONFIGURED=0
 PHYSICAL_MONITOR=""     # deprecated alias, still honoured for compatibility
 REFRESH_HZ=120
 SUNSHINE_SERVICE="app-dev.lizardbyte.app.Sunshine.service"
@@ -40,16 +83,22 @@ SUNSHINE_CONFIG="$HOME/.config/sunshine/sunshine.conf"
 
 for cfg in "${CONFIG_FILES[@]}"; do
     if [[ -r "$cfg" ]]; then
-        # shellcheck disable=SC1090
-        source "$cfg"
+        # Remember that the key was present even when it is an empty list:
+        # bash cannot distinguish "empty array" from "unset", and an explicit
+        # [] must not be replaced by the default.
+        if grep -qE '^[[:space:]]*PRIMARY_OUTPUTS[[:space:]]*=' "$cfg"; then
+            PRIMARY_OUTPUTS_CONFIGURED=1
+        fi
+        load_config "$cfg"
     fi
 done
 
-# Normalise PRIMARY_OUTPUTS into an array. A config file may set either the
-# array form or a plain string (space/comma separated), because the value can
-# come from an older generated config.
-if [[ "$(declare -p PRIMARY_OUTPUTS 2>/dev/null)" != "declare -a"* ]]; then
-    _scalar="${PRIMARY_OUTPUTS:-}"
+# Normalise whatever form was configured into an array. A bash array is used
+# as-is; a scalar (from the bracket syntax or a plain string) is split on
+# commas and whitespace.
+if ((PRIMARY_OUTPUTS_CONFIGURED)) &&
+   [[ "$(declare -p PRIMARY_OUTPUTS 2>/dev/null)" != "declare -a"* ]]; then
+    _scalar="${PRIMARY_OUTPUTS-}"
     PRIMARY_OUTPUTS=()
     for _conn in ${_scalar//,/ }; do
         [[ -n "$_conn" ]] && PRIMARY_OUTPUTS+=("$_conn")
@@ -58,14 +107,16 @@ if [[ "$(declare -p PRIMARY_OUTPUTS 2>/dev/null)" != "declare -a"* ]]; then
 fi
 
 # Backwards compatibility: the pre-1.3 config named a single monitor in
-# PHYSICAL_MONITOR. Honour it only when PRIMARY_OUTPUTS was not set, so a
-# newer user config always wins over the old system-wide default.
-if ((${#PRIMARY_OUTPUTS[@]} == 0)) && [[ -n "${PHYSICAL_MONITOR:-}" ]]; then
+# PHYSICAL_MONITOR. Honour it only when PRIMARY_OUTPUTS was not configured at
+# all, so a newer user config always wins over the old system-wide default.
+if ((!PRIMARY_OUTPUTS_CONFIGURED)) && [[ -n "${PHYSICAL_MONITOR:-}" ]]; then
     PRIMARY_OUTPUTS=("$PHYSICAL_MONITOR")
 fi
 
-# With nothing configured at all, assume the usual single desktop monitor.
-if ((${#PRIMARY_OUTPUTS[@]} == 0)); then
+# Nothing configured anywhere: assume the usual single desktop monitor.
+# An explicit empty list is kept empty and rejected by require_primary_outputs,
+# rather than silently substituting a guess.
+if ((!PRIMARY_OUTPUTS_CONFIGURED)) && [[ -z "${PHYSICAL_MONITOR:-}" ]]; then
     PRIMARY_OUTPUTS=(DP-1)
 fi
 

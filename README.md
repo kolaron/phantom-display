@@ -50,14 +50,14 @@ Configure your connectors in `/etc/phantom-display.conf` (or
 
 ```ini
 OUTPUT_NAME="Virtual-Sunshine"
-PRIMARY_OUTPUTS=(DP-1 DP-2)
+PRIMARY_OUTPUTS=[DP-1, DP-2]
 REFRESH_HZ=120
 ```
 
-`PRIMARY_OUTPUTS` lists the connectors you drive while sitting at the desk.
-**Every** connector in the list is disabled when you start streaming and
-restored when you stop. A single-element list is the normal case; add more if
-you use a multi-monitor desktop.
+`PRIMARY_OUTPUTS` lists the connectors you drive while sitting at the desk, as
+a bracketed list. **Every** connector in the list is disabled when you start
+streaming and restored when you stop. A single-element list is the normal case;
+add more if you use a multi-monitor desktop.
 
 Find connector names with `kscreen-doctor --outputs`.
 
@@ -70,6 +70,20 @@ A connector in `PRIMARY_OUTPUTS` that is currently absent is skipped, so
 removing hardware does not break `stream` or `local`. The command only fails
 when **none** of the configured outputs exists, since streaming would then
 leave nothing to restore.
+
+Accepted spellings, if you edit the file by hand:
+
+| Form | Note |
+| --- | --- |
+| `PRIMARY_OUTPUTS=[DP-1, DP-2]` | preferred |
+| `PRIMARY_OUTPUTS=[DP-1]` | single entry |
+| `PRIMARY_OUTPUTS=(DP-1 DP-2)` | bash array |
+| `PRIMARY_OUTPUTS="DP-1 DP-2"` | plain string, space or comma separated |
+| `PHYSICAL_MONITOR="DP-1"` | pre-1.3 name, still honoured as a fallback |
+
+An explicit empty list (`PRIMARY_OUTPUTS=[]`) is rejected rather than replaced
+by a default, so a mistake is reported instead of silently managing an output
+you did not choose.
 
 Check the effective configuration and connector health at any time:
 

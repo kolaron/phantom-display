@@ -1,6 +1,6 @@
 # Maintainer: Tibor Bukovics <tiborbukovics@users.noreply.github.com>
 pkgname=phantom-display
-pkgver=1.3.0
+pkgver=1.4.0
 pkgrel=1
 pkgdesc="Sunshine streaming add-on: headless virtual monitor for KDE Plasma"
 arch=('x86_64')
@@ -33,9 +33,9 @@ source=(
 # Checksums generated with: makepkg -g
 sha256sums=(
     '13e321e9be906f451d4d4c6cc111f26bec5ce8aca230d816574540cb30ddc211'
-    'daacabfe005de26f14528696075e3a5538d0b7d7b87824a31724b5003c238af5'
+    '66e28d6a6179bfc19ea1f3dc58a2d42ffd7fefdb660d1af1d50f57074a86f891'
     '0d9202011a47bb79e356774229a3ad64dca7c5d527e25a8cfc70a5fa6ba4dc20'
-    'c4b8ce61e04c0d587a6d61fc615713d9fbfb4b70e6f725faedd39ef20845a21a'
+    'f49d51f39e8304dde835d1296474233c6fb0f4e0af6c59b815e1b2d7271baad6'
     'eb5964cc49a37ce5babe619be7cdbe8d4223fe8a7f8f88f99d8414353121fdc2'
     '64c78e6ea5753426f5a5caff42fd2d53fd7bebf1b70c9765e9676a0bdeb136aa'
 )
