@@ -29,7 +29,7 @@ CONFIG_FILES=(
 
 OUTPUT_NAME="Virtual-Sunshine"
 PHYSICAL_MONITOR="DP-1"
-TV="HDMI-A-1"
+TV=""
 REFRESH_HZ=120
 SUNSHINE_SERVICE="app-dev.lizardbyte.app.Sunshine.service"
 SUNSHINE_CONFIG="$HOME/.config/sunshine/sunshine.conf"
@@ -125,6 +125,113 @@ def walk(node):
 walk(data)
 sys.exit(1)
 ' "$wanted"
+}
+
+# Report a connector's state from kscreen-doctor --json.
+# Prints one of: connected|disconnected, then enabled|disabled|unknown.
+#
+# Caveat that cost real debugging time: KWin virtual outputs (created by the
+# zkde_screencast protocol) report "enabled": null and also lack "geometry",
+# but DO report a real "size", "currentModeId" and priority. Physical outputs
+# report "enabled": true/false. So an enabled-ness test must treat a virtual
+# output with a non-zero size as enabled, and must not rely on the "enabled"
+# key alone.
+output_state() {
+    local wanted="$1"
+    kscreen-doctor --json 2>/dev/null | python3 -c '
+import json, sys
+
+want = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+
+found = []
+
+def walk(node):
+    if isinstance(node, dict):
+        if node.get("name") == want and "connected" in node:
+            found.append(node)
+        for value in node.values():
+            walk(value)
+    elif isinstance(node, list):
+        for value in node:
+            walk(value)
+
+walk(data)
+if not found:
+    sys.exit(1)
+
+o = found[0]
+if not o.get("connected"):
+    print("disconnected unknown")
+    sys.exit(0)
+
+enabled = o.get("enabled")
+if enabled is None:
+    # Virtual output: no "enabled" key semantics. A size with a current mode
+    # means it is driving pixels.
+    size = o.get("size") or {}
+    if o.get("currentModeId") not in (None, "", "0") and size.get("width"):
+        enabled = True
+    else:
+        enabled = False
+
+print("connected", "enabled" if enabled else "disabled")
+' "$wanted"
+}
+
+output_is_enabled() {
+    local state
+    state="$(output_state "$1" 2>/dev/null)" || return 1
+    [[ "$state" == "connected enabled" ]]
+}
+
+# kscreen-doctor ALWAYS exits 0 -- including for unknown connectors and
+# malformed arguments (verified on this system). It reports failures only on
+# stderr, so `if ! kscreen-doctor ...; then` is misleading and silently accepts
+# a no-op. Every state-changing call must therefore be verified by re-reading
+# the output state, not by trusting the exit status.
+#
+# Usage: apply_output_state <description> <args...>
+apply_output_state() {
+    local description="$1"
+    shift
+    local stderr_file out
+
+    stderr_file="$(mktemp)" || die "could not create a temporary file"
+    if ! kscreen-doctor "$@" >/dev/null 2>"$stderr_file"; then
+        out="$(cat "$stderr_file" 2>/dev/null)"
+        rm -f "$stderr_file"
+        warn "$description: kscreen-doctor failed${out:+: $out}"
+        return 1
+    fi
+
+    # A "not found" complaint means the connector does not exist.
+    if grep -qi 'not found' "$stderr_file" 2>/dev/null; then
+        out="$(head -1 "$stderr_file")"
+        rm -f "$stderr_file"
+        warn "$description: $out"
+        return 1
+    fi
+    rm -f "$stderr_file"
+    return 0
+}
+
+# True when the connector exists in this KWin session (connected or not).
+output_known() {
+    output_state "$1" >/dev/null 2>&1
+}
+
+# TV is optional and belongs to another seat on this machine, so it may be
+# absent entirely. Only touch it when this KWin session actually knows it.
+disable_tv_if_present() {
+    [[ -n "$TV" ]] || return 0
+    if ! output_known "$TV"; then
+        return 0
+    fi
+    apply_output_state "could not disable $TV" "output.$TV.disable" || true
 }
 
 wait_for_output() {
@@ -234,7 +341,7 @@ stream_mode() {
         # If we were already streaming, physical outputs are currently off:
         # bring the monitor back so the machine is not left headless.
         if [[ "$(cat "$STATE_FILE" 2>/dev/null)" == "stream" ]]; then
-            kscreen-doctor "output.$PHYSICAL_MONITOR.enable" >/dev/null 2>&1 || true
+            restore_physical_monitor
             printf 'local\n' > "$STATE_FILE"
         fi
         stop_helper
@@ -247,25 +354,33 @@ stream_mode() {
         "output.$OUTPUT_NAME.addCustomMode.$MODE_WIDTH.$MODE_HEIGHT.$refresh_mhz.reduced" \
         >/dev/null 2>&1 || true
 
-    if ! kscreen-doctor \
+    apply_output_state "could not enable $OUTPUT_NAME" \
         "output.$OUTPUT_NAME.enable" \
         "output.$OUTPUT_NAME.mode.${MODE_WIDTH}x${MODE_HEIGHT}@$MODE_REFRESH_HZ" \
         "output.$OUTPUT_NAME.position.0,0" \
         "output.$OUTPUT_NAME.priority.1" \
-        "output.$OUTPUT_NAME.scale.1" >/dev/null; then
+        "output.$OUTPUT_NAME.scale.1" ||
+        {
+            stop_helper
+            die "KWin did not enable the virtual output; physical outputs untouched"
+        }
+
+    # Verify the virtual output really came up: exit status alone is unreliable.
+    if ! output_is_enabled "$OUTPUT_NAME"; then
         stop_helper
-        die "KWin rejected enabling the virtual output; physical outputs untouched"
+        die "the virtual output exists but is not enabled; physical outputs untouched"
     fi
 
-    local disable_args=("output.$PHYSICAL_MONITOR.disable")
-    [[ -n "$TV" ]] && disable_args+=("output.$TV.disable")
-
-    if ! kscreen-doctor "${disable_args[@]}" >/dev/null; then
-        kscreen-doctor "output.$PHYSICAL_MONITOR.enable" >/dev/null 2>&1 || true
-        [[ -n "$TV" ]] && kscreen-doctor "output.$TV.disable" >/dev/null 2>&1 || true
+    # Only disable the physical monitor once the virtual one is confirmed
+    # enabled, so the machine is never left without any output.
+    if ! apply_output_state "could not disable $PHYSICAL_MONITOR" \
+        "output.$PHYSICAL_MONITOR.disable"; then
+        restore_physical_monitor
         stop_helper
-        die "KWin rejected disabling physical outputs; rolled back"
+        die "could not disable $PHYSICAL_MONITOR; rolled back"
     fi
+
+    disable_tv_if_present
 
     # Sunshine re-enumerates outputs at every stream start, so no restart is
     # needed here: the running session keeps its connection.
@@ -275,18 +390,41 @@ stream_mode() {
         "$PHYSICAL_MONITOR"
 }
 
-local_mode() {
-    require_physical_monitor
-
-    # Let KWin choose the output's preferred mode instead of hardcoding one.
-    if ! kscreen-doctor \
+# Best-effort re-enable of the physical monitor. Used on error paths, so it must
+# never abort the caller and must not depend on kscreen-doctor's exit status.
+restore_physical_monitor() {
+    [[ -n "$PHYSICAL_MONITOR" ]] || return 0
+    kscreen-doctor \
         "output.$PHYSICAL_MONITOR.enable" \
         "output.$PHYSICAL_MONITOR.position.0,0" \
         "output.$PHYSICAL_MONITOR.priority.1" \
-        "output.$PHYSICAL_MONITOR.scale.1" >/dev/null; then
-        die "could not enable $PHYSICAL_MONITOR; check the connector in /etc/phantom-display.conf"
+        "output.$PHYSICAL_MONITOR.scale.1" >/dev/null 2>&1 || true
+}
+
+local_mode() {
+    require_physical_monitor
+
+    # Refuse to switch away from a virtual output we cannot remove: otherwise
+    # the session can end up with no usable output at all.
+    if ! output_known "$PHYSICAL_MONITOR"; then
+        die "connector $PHYSICAL_MONITOR is not present in this KWin session; \
+check PHYSICAL_MONITOR in /etc/phantom-display.conf (see: kscreen-doctor --outputs)"
     fi
-    [[ -n "$TV" ]] && kscreen-doctor "output.$TV.disable" >/dev/null 2>&1 || true
+
+    # Let KWin choose the output's preferred mode instead of hardcoding one.
+    apply_output_state "could not enable $PHYSICAL_MONITOR" \
+        "output.$PHYSICAL_MONITOR.enable" \
+        "output.$PHYSICAL_MONITOR.position.0,0" \
+        "output.$PHYSICAL_MONITOR.priority.1" \
+        "output.$PHYSICAL_MONITOR.scale.1" ||
+        die "could not enable $PHYSICAL_MONITOR; check the connector in /etc/phantom-display.conf"
+
+    # Verify by state: a silently ignored request must not be reported as success.
+    if ! output_is_enabled "$PHYSICAL_MONITOR"; then
+        die "$PHYSICAL_MONITOR did not come up; leaving the virtual output in place"
+    fi
+
+    disable_tv_if_present
 
     stop_helper
     printf 'local\n' > "$STATE_FILE"
@@ -316,6 +454,22 @@ status_mode() {
     printf 'Capture:  '
     grep -E '^[[:space:]]*(capture|output_name)[[:space:]]*=' "$SUNSHINE_CONFIG" 2>/dev/null |
         paste -sd', ' - || printf 'not configured\n'
+
+    # Report configured connectors, flagging any this session cannot see. A
+    # stale PHYSICAL_MONITOR or TV is the usual cause of a mode change that
+    # appears to succeed but leaves the session on the wrong output.
+    printf 'Configured connectors:\n'
+    local conn state
+    for conn in "$PHYSICAL_MONITOR" "$TV"; do
+        [[ -n "$conn" ]] || continue
+        if state="$(output_state "$conn" 2>/dev/null)"; then
+            printf '  %-12s %s\n' "$conn" "$state"
+        elif [[ "$conn" == "$TV" ]]; then
+            printf '  %-12s not present (optional, ignored)\n' "$conn"
+        else
+            printf '  %-12s NOT PRESENT - check the config!\n' "$conn"
+        fi
+    done
     printf '\n'
     kscreen-doctor --outputs
 }

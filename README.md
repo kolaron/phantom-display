@@ -51,11 +51,31 @@ Configure your connectors in `/etc/phantom-display.conf` (or
 ```ini
 OUTPUT_NAME="Virtual-Sunshine"
 PHYSICAL_MONITOR="DP-1"
-TV="HDMI-A-1"
+TV=""
 REFRESH_HZ=120
 ```
 
-Find connector names with `kscreen-doctor --outputs`.
+Find connector names with `kscreen-doctor --outputs`. Only set `TV` when that
+connector appears in this same KWin session. On zoidberg, the TV is assigned to
+the separate `seat-tv` session, so it is not a connector that nehrvim's Sunshine
+KWin session can disable — `TV=""` there.
+
+`TV` is optional and forgiving: if the connector is absent from the session it
+is **skipped silently**, so a display that has been physically removed does not
+break `stream` or `local`. By contrast a missing `PHYSICAL_MONITOR` is a hard
+error, because the session would be left without a usable output.
+
+Check the effective configuration and connector health at any time:
+
+```bash
+phantom-display status
+```
+
+```
+Configured connectors:
+  DP-1         connected enabled
+  HDMI-A-1     not present (optional, ignored)
+```
 
 ## One-time setup
 
@@ -67,6 +87,17 @@ phantom-display setup
 
 This writes `capture = kwin` and `output_name = Virtual-Sunshine` into
 `sunshine.conf`.
+
+Sunshine's KWin capture also needs the KWin Wayland socket in its service
+environment. On zoidberg that socket is `wayland-1`; install the included
+systemd user-service override so Sunshine retains it after future restarts:
+
+```bash
+mkdir -p ~/.config/systemd/user/app-dev.lizardbyte.app.Sunshine.service.d
+install -m0644 sunshine-wayland.override.conf \
+  ~/.config/systemd/user/app-dev.lizardbyte.app.Sunshine.service.d/override.conf
+systemctl --user daemon-reload
+```
 
 After this, Sunshine re-enumerates outputs every time a stream starts, so
 switching displays never requires a restart and never drops a session.
@@ -148,12 +179,40 @@ streaming and cost bandwidth); 1080p and 1440p use `REFRESH_HZ` (default 120).
 
 ## Safety
 
-- Physical outputs are only disabled after the virtual output is confirmed
-  present, and a rejected change is rolled back.
+- **State is verified, never assumed.** `kscreen-doctor` always exits 0 — even
+  for an unknown connector or a malformed argument (verified on Plasma 6). It
+  reports failures only on stderr, so `if ! kscreen-doctor …; then` silently
+  accepts a no-op. Every state change is therefore re-checked by reading the
+  output state from `kscreen-doctor --json`, and a "not found" reply is treated
+  as a failure.
+- Physical outputs are only disabled after the virtual output is **confirmed
+  enabled**, so the session is never left without any output.
+- `local` refuses to run when `PHYSICAL_MONITOR` is not present in the session,
+  rather than reporting success while enabling nothing. It also verifies
+  afterwards that the monitor actually came up.
+- Error paths re-enable the physical monitor on a best-effort basis, so a failed
+  switch cannot leave the machine headless.
+- The optional `TV` connector is skipped silently when absent, which makes
+  removing a display from the session harmless.
 - A `flock` guard prevents concurrent mode changes.
-- `local` restores whichever mode KWin considers preferred, so it adapts if the
-  monitor or its mode list changes.
 - Helper cleanup matches `argv[0]` exactly and never kills the calling shell.
+
+### Virtual vs physical outputs in `kscreen-doctor`
+
+Worth knowing when debugging or extending this tool: the two output kinds
+report differently in `kscreen-doctor --json`.
+
+| Field | Physical output | Virtual output |
+| --- | --- | --- |
+| `enabled` | `true` / `false` | **`null`** (key present, no meaning) |
+| `geometry` | present | **absent** |
+| `size`, `currentModeId`, `priority` | present | present |
+
+So `enabled` alone cannot tell you whether a virtual output is live. The code
+treats a virtual output with a non-zero `size` and a real `currentModeId` as
+enabled. A freshly created virtual output reports `enabled: null` until it is
+given a mode, which is precisely the state that must *not* be mistaken for
+"enabled".
 
 ## Troubleshooting
 
@@ -166,8 +225,23 @@ desktop file is missing or not yet picked up. Ensure
 `$XDG_RUNTIME_DIR/phantom-display-helper.log`. Confirm you are in a Plasma
 Wayland session (`echo $XDG_SESSION_TYPE` should print `wayland`).
 
-**`could not enable DP-1`** The connector name in `/etc/phantom-display.conf` is
-wrong or the monitor is unplugged. Verify with `kscreen-doctor --outputs`.
+**`connector X is not present in this KWin session`** `PHYSICAL_MONITOR` names a
+connector this session cannot see — wrong name, unplugged monitor, or the display
+was moved to another seat. Verify with `kscreen-doctor --outputs` and compare
+with `phantom-display status`, which lists each configured connector's state.
+
+**`the virtual output exists but is not enabled`** The helper created the output
+but KWin did not give it a mode. Check
+`$XDG_RUNTIME_DIR/phantom-display-helper.log`; the physical outputs are left
+untouched and the session stays usable.
+
+**`could not enable DP-1` / `did not come up`** The connector name in
+`/etc/phantom-display.conf` is wrong or the monitor is unplugged. Verify with
+`kscreen-doctor --outputs`.
+
+**A mode change seems to succeed but nothing changed** `kscreen-doctor` exits 0
+even when it ignores a request. Check the reported connector states in
+`phantom-display status` rather than trusting the exit code.
 
 **Streams fall back to the physical monitor** Sunshine logs
 `Previous active display [Virtual-Sunshine] is no longer present` when no
