@@ -50,20 +50,26 @@ Configure your connectors in `/etc/phantom-display.conf` (or
 
 ```ini
 OUTPUT_NAME="Virtual-Sunshine"
-PHYSICAL_MONITOR="DP-1"
-TV=""
+PRIMARY_OUTPUTS=(DP-1 DP-2)
 REFRESH_HZ=120
 ```
 
-Find connector names with `kscreen-doctor --outputs`. Only set `TV` when that
-connector appears in this same KWin session. On zoidberg, the TV is assigned to
-the separate `seat-tv` session, so it is not a connector that nehrvim's Sunshine
-KWin session can disable — `TV=""` there.
+`PRIMARY_OUTPUTS` lists the connectors you drive while sitting at the desk.
+**Every** connector in the list is disabled when you start streaming and
+restored when you stop. A single-element list is the normal case; add more if
+you use a multi-monitor desktop.
 
-`TV` is optional and forgiving: if the connector is absent from the session it
-is **skipped silently**, so a display that has been physically removed does not
-break `stream` or `local`. By contrast a missing `PHYSICAL_MONITOR` is a hard
-error, because the session would be left without a usable output.
+Find connector names with `kscreen-doctor --outputs`.
+
+Any output **not** listed is ignored completely — the tool never enables,
+disables or restores it. This is deliberate: it makes a TV on another seat, a
+second GPU, or a display you have since unplugged irrelevant to this tool
+rather than a failure mode.
+
+A connector in `PRIMARY_OUTPUTS` that is currently absent is skipped, so
+removing hardware does not break `stream` or `local`. The command only fails
+when **none** of the configured outputs exists, since streaming would then
+leave nothing to restore.
 
 Check the effective configuration and connector health at any time:
 
@@ -72,9 +78,11 @@ phantom-display status
 ```
 
 ```
-Configured connectors:
+Primary outputs:
   DP-1         connected enabled
-  HDMI-A-1     not present (optional, ignored)
+  DP-2         connected disabled
+Other outputs (ignored):
+  HDMI-A-2
 ```
 
 ## One-time setup
@@ -112,9 +120,9 @@ phantom-display local             # back to the physical monitor
 phantom-display status            # current mode, outputs, Sunshine state
 ```
 
-`stream` disables the physical monitor and the TV, so the session runs purely on
-the virtual output. `local` re-enables the physical monitor at its preferred
-mode and removes the virtual output.
+`stream` disables every connector in `PRIMARY_OUTPUTS`, so the session runs
+purely on the virtual output. `local` re-enables each of them at its preferred
+mode and removes the virtual output. Outputs not listed are never touched.
 
 ## Sunshine integration
 
@@ -187,10 +195,12 @@ streaming and cost bandwidth); 1080p and 1440p use `REFRESH_HZ` (default 120).
   as a failure.
 - Physical outputs are only disabled after the virtual output is **confirmed
   enabled**, so the session is never left without any output.
-- `local` refuses to run when `PHYSICAL_MONITOR` is not present in the session,
-  rather than reporting success while enabling nothing. It also verifies
-  afterwards that the monitor actually came up.
-- Error paths re-enable the physical monitor on a best-effort basis, so a failed
+- `local` verifies afterwards that at least one primary output actually came up,
+  rather than reporting success while enabling nothing.
+- A connector in `PRIMARY_OUTPUTS` that is absent is skipped, so unplugging or
+  removing a display never breaks a switch. Only a list where **none** of the
+  outputs exists is fatal.
+- Error paths re-enable every primary output on a best-effort basis, so a failed
   switch cannot leave the machine headless.
 - The optional `TV` connector is skipped silently when absent, which makes
   removing a display from the session harmless.
@@ -225,10 +235,11 @@ desktop file is missing or not yet picked up. Ensure
 `$XDG_RUNTIME_DIR/phantom-display-helper.log`. Confirm you are in a Plasma
 Wayland session (`echo $XDG_SESSION_TYPE` should print `wayland`).
 
-**`connector X is not present in this KWin session`** `PHYSICAL_MONITOR` names a
-connector this session cannot see — wrong name, unplugged monitor, or the display
-was moved to another seat. Verify with `kscreen-doctor --outputs` and compare
-with `phantom-display status`, which lists each configured connector's state.
+**`none of the configured primary outputs ... is present`** No connector in
+`PRIMARY_OUTPUTS` exists in this KWin session — wrong names, all unplugged, or
+the displays belong to another seat. Verify with `kscreen-doctor --outputs` and
+compare with `phantom-display status`, which lists each configured output's
+state and the ignored ones separately.
 
 **`the virtual output exists but is not enabled`** The helper created the output
 but KWin did not give it a mode. Check

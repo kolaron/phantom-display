@@ -11,11 +11,15 @@
 #
 # Recognised settings:
 #   OUTPUT_NAME       KWin name of the virtual output (default: Virtual-Sunshine)
-#   PHYSICAL_MONITOR  connector of the monitor used when sitting at the desk
-#   TV                second physical connector to keep disabled (may be empty)
+#   PRIMARY_OUTPUTS   connectors driven while sitting at the desk; ALL of them
+#                     are disabled while streaming and restored afterwards
+#                     (array; the legacy PHYSICAL_MONITOR value still works)
 #   REFRESH_HZ        refresh rate of the virtual output (default: 120)
 #   SUNSHINE_SERVICE  systemd user unit of Sunshine
 #   SUNSHINE_CONFIG   path to sunshine.conf
+#
+# Any connector not listed in PRIMARY_OUTPUTS is ignored entirely -- for
+# example a TV that belongs to another seat or is no longer attached.
 #
 set -u -o pipefail
 
@@ -28,8 +32,8 @@ CONFIG_FILES=(
 )
 
 OUTPUT_NAME="Virtual-Sunshine"
-PHYSICAL_MONITOR="DP-1"
-TV=""
+PRIMARY_OUTPUTS=()      # filled in after config loading, see below
+PHYSICAL_MONITOR=""     # deprecated alias, still honoured for compatibility
 REFRESH_HZ=120
 SUNSHINE_SERVICE="app-dev.lizardbyte.app.Sunshine.service"
 SUNSHINE_CONFIG="$HOME/.config/sunshine/sunshine.conf"
@@ -41,8 +45,30 @@ for cfg in "${CONFIG_FILES[@]}"; do
     fi
 done
 
-PHYSICAL_MONITOR="${PHYSICAL_MONITOR:-}"
-TV="${TV:-}"
+# Normalise PRIMARY_OUTPUTS into an array. A config file may set either the
+# array form or a plain string (space/comma separated), because the value can
+# come from an older generated config.
+if [[ "$(declare -p PRIMARY_OUTPUTS 2>/dev/null)" != "declare -a"* ]]; then
+    _scalar="${PRIMARY_OUTPUTS:-}"
+    PRIMARY_OUTPUTS=()
+    for _conn in ${_scalar//,/ }; do
+        [[ -n "$_conn" ]] && PRIMARY_OUTPUTS+=("$_conn")
+    done
+    unset _scalar _conn
+fi
+
+# Backwards compatibility: the pre-1.3 config named a single monitor in
+# PHYSICAL_MONITOR. Honour it only when PRIMARY_OUTPUTS was not set, so a
+# newer user config always wins over the old system-wide default.
+if ((${#PRIMARY_OUTPUTS[@]} == 0)) && [[ -n "${PHYSICAL_MONITOR:-}" ]]; then
+    PRIMARY_OUTPUTS=("$PHYSICAL_MONITOR")
+fi
+
+# With nothing configured at all, assume the usual single desktop monitor.
+if ((${#PRIMARY_OUTPUTS[@]} == 0)); then
+    PRIMARY_OUTPUTS=(DP-1)
+fi
+
 REFRESH_HZ="${REFRESH_HZ:-120}"
 
 MODE_WIDTH=2560
@@ -77,14 +103,18 @@ usage() {
 Usage: $PROGRAM <command> [options]
 
 Commands:
-  stream [1080p|1440p|4k]  Create the virtual monitor and disable physical
-                           outputs. Defaults to 1440p.
-  local                    Restore the physical monitor and remove the
-                           virtual one.
+  stream [1080p|1440p|4k]  Create the virtual monitor and disable every
+                           configured primary output. Defaults to 1440p.
+  local                    Restore every configured primary output and
+                           remove the virtual one.
   setup                    One-time: pin Sunshine to KWin capture of the
                            virtual output (restarts Sunshine once).
-  status                   Show current mode, outputs and Sunshine state.
+  status                   Show current mode, primary outputs and Sunshine
+                           state.
   help                     Show this help.
+
+Only the connectors listed in PRIMARY_OUTPUTS are managed. Any other output
+this session can see is ignored and never touched.
 EOF
 }
 
@@ -224,14 +254,55 @@ output_known() {
     output_state "$1" >/dev/null 2>&1
 }
 
-# TV is optional and belongs to another seat on this machine, so it may be
-# absent entirely. Only touch it when this KWin session actually knows it.
-disable_tv_if_present() {
-    [[ -n "$TV" ]] || return 0
-    if ! output_known "$TV"; then
-        return 0
-    fi
-    apply_output_state "could not disable $TV" "output.$TV.disable" || true
+# Connectors this session knows, one per line. Used to report which of the
+# configured primary outputs are actually present.
+present_primary_outputs() {
+    local conn
+    for conn in "${PRIMARY_OUTPUTS[@]}"; do
+        [[ -n "$conn" ]] || continue
+        output_known "$conn" && printf '%s\n' "$conn"
+    done
+}
+
+# Fail if none of the configured primary outputs exists in this KWin session.
+# A single stale name among several valid ones is tolerated; a completely
+# unusable list is not, because streaming would leave nothing to restore.
+require_primary_outputs() {
+    ((${#PRIMARY_OUTPUTS[@]})) ||
+        die "PRIMARY_OUTPUTS is empty (see /etc/phantom-display.conf)"
+    local present
+    present="$(present_primary_outputs)"
+    [[ -n "$present" ]] && return 0
+    die "none of the configured primary outputs (${PRIMARY_OUTPUTS[*]}) is present in this KWin session; \
+check PRIMARY_OUTPUTS in /etc/phantom-display.conf (see: kscreen-doctor --outputs)"
+}
+
+# Best-effort re-enable of every configured primary output. Used on error
+# paths, so it must never abort the caller and never trust exit status.
+restore_primary_outputs() {
+    local conn
+    for conn in "${PRIMARY_OUTPUTS[@]}"; do
+        [[ -n "$conn" ]] || continue
+        kscreen-doctor \
+            "output.$conn.enable" \
+            "output.$conn.position.0,0" \
+            "output.$conn.priority.1" \
+            "output.$conn.scale.1" >/dev/null 2>&1 || true
+    done
+}
+
+# Disable every configured primary output. Returns non-zero if any request
+# was ignored, so the caller can roll back.
+disable_primary_outputs() {
+    local conn failed=0
+    for conn in "${PRIMARY_OUTPUTS[@]}"; do
+        [[ -n "$conn" ]] || continue
+        # A connector that is gone needs no disabling; skip it silently so a
+        # removed display never breaks streaming.
+        output_known "$conn" || continue
+        apply_output_state "could not disable $conn" "output.$conn.disable" || failed=1
+    done
+    return $failed
 }
 
 wait_for_output() {
@@ -316,16 +387,11 @@ apply_mode() {
     esac
 }
 
-require_physical_monitor() {
-    [[ -n "$PHYSICAL_MONITOR" ]] ||
-        die "PHYSICAL_MONITOR is not configured (see /etc/phantom-display.conf)"
-}
-
 stream_mode() {
     local refresh_mhz
 
     apply_mode "${1:-1440p}"
-    require_physical_monitor
+    require_primary_outputs
     refresh_mhz=$(( MODE_REFRESH_HZ * 1000 ))
 
     # Re-creating the output avoids a stale helper when the mode changes.
@@ -338,10 +404,10 @@ stream_mode() {
 
     start_helper
     wait_for_output "$OUTPUT_NAME" || {
-        # If we were already streaming, physical outputs are currently off:
-        # bring the monitor back so the machine is not left headless.
+        # If we were already streaming, primary outputs are currently off:
+        # bring them back so the machine is not left headless.
         if [[ "$(cat "$STATE_FILE" 2>/dev/null)" == "stream" ]]; then
-            restore_physical_monitor
+            restore_primary_outputs
             printf 'local\n' > "$STATE_FILE"
         fi
         stop_helper
@@ -362,73 +428,70 @@ stream_mode() {
         "output.$OUTPUT_NAME.scale.1" ||
         {
             stop_helper
-            die "KWin did not enable the virtual output; physical outputs untouched"
+            die "KWin did not enable the virtual output; primary outputs untouched"
         }
 
     # Verify the virtual output really came up: exit status alone is unreliable.
     if ! output_is_enabled "$OUTPUT_NAME"; then
         stop_helper
-        die "the virtual output exists but is not enabled; physical outputs untouched"
+        die "the virtual output exists but is not enabled; primary outputs untouched"
     fi
 
-    # Only disable the physical monitor once the virtual one is confirmed
+    # Only disable the primary outputs once the virtual one is confirmed
     # enabled, so the machine is never left without any output.
-    if ! apply_output_state "could not disable $PHYSICAL_MONITOR" \
-        "output.$PHYSICAL_MONITOR.disable"; then
-        restore_physical_monitor
+    if ! disable_primary_outputs; then
+        restore_primary_outputs
         stop_helper
-        die "could not disable $PHYSICAL_MONITOR; rolled back"
+        die "could not disable all primary outputs; rolled back"
     fi
-
-    disable_tv_if_present
 
     # Sunshine re-enumerates outputs at every stream start, so no restart is
     # needed here: the running session keeps its connection.
     printf 'stream\n' > "$STATE_FILE"
-    printf '%s: stream mode, %s %dx%d@%d, %s disabled\n' \
+    printf '%s: stream mode, %s %dx%d@%d, disabled: %s\n' \
         "$PROGRAM" "$OUTPUT_NAME" "$MODE_WIDTH" "$MODE_HEIGHT" "$MODE_REFRESH_HZ" \
-        "$PHYSICAL_MONITOR"
-}
-
-# Best-effort re-enable of the physical monitor. Used on error paths, so it must
-# never abort the caller and must not depend on kscreen-doctor's exit status.
-restore_physical_monitor() {
-    [[ -n "$PHYSICAL_MONITOR" ]] || return 0
-    kscreen-doctor \
-        "output.$PHYSICAL_MONITOR.enable" \
-        "output.$PHYSICAL_MONITOR.position.0,0" \
-        "output.$PHYSICAL_MONITOR.priority.1" \
-        "output.$PHYSICAL_MONITOR.scale.1" >/dev/null 2>&1 || true
+        "$(present_primary_outputs | paste -sd, -)"
 }
 
 local_mode() {
-    require_physical_monitor
-
-    # Refuse to switch away from a virtual output we cannot remove: otherwise
+    # Refuse to switch away from a virtual output we cannot replace: otherwise
     # the session can end up with no usable output at all.
-    if ! output_known "$PHYSICAL_MONITOR"; then
-        die "connector $PHYSICAL_MONITOR is not present in this KWin session; \
-check PHYSICAL_MONITOR in /etc/phantom-display.conf (see: kscreen-doctor --outputs)"
+    require_primary_outputs
+
+    local conn failed=0
+    for conn in "${PRIMARY_OUTPUTS[@]}"; do
+        [[ -n "$conn" ]] || continue
+        # A connector that is gone cannot be restored; skip it rather than
+        # failing the whole switch.
+        output_known "$conn" || continue
+        apply_output_state "could not enable $conn" \
+            "output.$conn.enable" \
+            "output.$conn.position.0,0" \
+            "output.$conn.priority.1" \
+            "output.$conn.scale.1" || failed=1
+    done
+    if ((failed)); then
+        die "at least one primary output could not be enabled; virtual output left in place"
     fi
 
-    # Let KWin choose the output's preferred mode instead of hardcoding one.
-    apply_output_state "could not enable $PHYSICAL_MONITOR" \
-        "output.$PHYSICAL_MONITOR.enable" \
-        "output.$PHYSICAL_MONITOR.position.0,0" \
-        "output.$PHYSICAL_MONITOR.priority.1" \
-        "output.$PHYSICAL_MONITOR.scale.1" ||
-        die "could not enable $PHYSICAL_MONITOR; check the connector in /etc/phantom-display.conf"
-
-    # Verify by state: a silently ignored request must not be reported as success.
-    if ! output_is_enabled "$PHYSICAL_MONITOR"; then
-        die "$PHYSICAL_MONITOR did not come up; leaving the virtual output in place"
+    # Verify by state: a silently ignored request must not be reported as
+    # success. At least one known primary output must now be driving pixels.
+    local restored="" checked=0
+    for conn in "${PRIMARY_OUTPUTS[@]}"; do
+        [[ -n "$conn" ]] || continue
+        output_known "$conn" || continue
+        checked=1
+        if output_is_enabled "$conn"; then
+            restored+="${restored:+, }$conn"
+        fi
+    done
+    if ((checked)) && [[ -z "$restored" ]]; then
+        die "no primary output came up; leaving the virtual output in place"
     fi
-
-    disable_tv_if_present
 
     stop_helper
     printf 'local\n' > "$STATE_FILE"
-    printf '%s: local mode, %s restored\n' "$PROGRAM" "$PHYSICAL_MONITOR"
+    printf '%s: local mode, restored: %s\n' "$PROGRAM" "$restored"
 }
 
 setup_mode() {
@@ -455,21 +518,57 @@ status_mode() {
     grep -E '^[[:space:]]*(capture|output_name)[[:space:]]*=' "$SUNSHINE_CONFIG" 2>/dev/null |
         paste -sd', ' - || printf 'not configured\n'
 
-    # Report configured connectors, flagging any this session cannot see. A
-    # stale PHYSICAL_MONITOR or TV is the usual cause of a mode change that
-    # appears to succeed but leaves the session on the wrong output.
-    printf 'Configured connectors:\n'
-    local conn state
-    for conn in "$PHYSICAL_MONITOR" "$TV"; do
+    # Report configured primary outputs, flagging any this session cannot see.
+    # A stale entry is the usual cause of a mode change that appears to succeed
+    # but leaves the session on the wrong output. Connectors not listed here are
+    # ignored by design and are never touched.
+    printf 'Primary outputs:\n'
+    local conn state any=0
+    for conn in "${PRIMARY_OUTPUTS[@]}"; do
         [[ -n "$conn" ]] || continue
+        any=1
         if state="$(output_state "$conn" 2>/dev/null)"; then
             printf '  %-12s %s\n' "$conn" "$state"
-        elif [[ "$conn" == "$TV" ]]; then
-            printf '  %-12s not present (optional, ignored)\n' "$conn"
         else
-            printf '  %-12s NOT PRESENT - check the config!\n' "$conn"
+            printf '  %-12s NOT PRESENT - skipped, check the config!\n' "$conn"
         fi
     done
+    ((any)) || printf '  (none configured - set PRIMARY_OUTPUTS)\n'
+
+    # Anything else this session can see is intentionally left alone.
+    local extra
+    extra="$(kscreen-doctor --json 2>/dev/null | python3 -c '
+import json, sys
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+
+skip = set(sys.argv[1:])
+names = []
+
+def walk(node):
+    if isinstance(node, dict):
+        if "connected" in node and "name" in node and node.get("name") not in skip:
+            names.append(node["name"])
+        for value in node.values():
+            walk(value)
+    elif isinstance(node, list):
+        for value in node:
+            walk(value)
+
+walk(data)
+for n in names:
+    print(n)
+' "${PRIMARY_OUTPUTS[@]}" "$OUTPUT_NAME")"
+    if [[ -n "$extra" ]]; then
+        printf 'Other outputs (ignored):\n'
+        while read -r conn; do
+            [[ -n "$conn" ]] && printf '  %s\n' "$conn"
+        done <<< "$extra"
+    fi
+
     printf '\n'
     kscreen-doctor --outputs
 }
