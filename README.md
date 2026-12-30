@@ -48,7 +48,20 @@ is not supported.
 makepkg -si
 ```
 
-### Fedora Linux and other distributions
+### Fedora Linux (RPM release)
+
+Download the `.rpm` from the
+[Releases page](https://github.com/kolaron/phantom-display/releases/latest)
+and install it:
+
+```bash
+sudo dnf install ./phantom-display-*.x86_64.rpm
+```
+
+`dnf` resolves the dependencies automatically, and upgrades preserve
+`/etc/phantom-display.conf`.
+
+### Fedora Linux and other distributions (from source)
 
 Install the build dependencies (Fedora example):
 
